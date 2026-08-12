@@ -63,6 +63,12 @@ class RadiusTrainConfig:
     seed: int = 42                     # train/test split seed
     data_seed: int = 0
     src: str = "train_4M"
+    # CLUSTER, not uniform. Training the radius on a uniform subsample measures the wrong
+    # geometry: keeping 5% of 4M thins every neighbourhood by 20x, so the radius that
+    # yields 200 neighbours in the subsample is not the one that yields 200 in the target,
+    # and any real sparsity is hidden because the subsample is sparse by construction.
+    # See `data.cluster_indices`.
+    sampling: str = "cluster"
     test_size: float = 0.2
     channels: tuple = ("wl", "geom")           # kernel blocks
     mean_channels: tuple = ("wl", "geom", "strain")   # linear prior mean
@@ -730,7 +736,8 @@ def main():
     from .pipeline import connect_dask
 
     client = connect_dask(a.scheduler_file, a.workers)
-    ds = get_data(src=cfg.src, n=cfg.n, seed=cfg.data_seed)
+    ds = get_data(src=cfg.src, n=cfg.n, seed=cfg.data_seed, sampling=cfg.sampling)
+    print(f"[train] sampling={cfg.sampling} ({len(ds.atoms):,} molecules)")
     idx = np.arange(len(ds.atoms))
     tr, te = train_test_split(idx, test_size=cfg.test_size, random_state=cfg.seed)
     names = list(cfg.channels)

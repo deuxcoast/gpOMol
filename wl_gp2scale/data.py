@@ -146,6 +146,77 @@ def _save_materialized(path, dataset):
             os.remove(tmp)
 
 
+#: cluster sample drawn by ``data_exploration.geom_sample`` -- whole (formula, charge,
+#: spin) groups taken intact. See ``sampling="cluster"`` in ``get_data``.
+CLUSTER_SAMPLE = os.path.join("data_exploration", "cache", "geom_clusters_200017.npz")
+
+
+def cluster_indices(n, path=CLUSTER_SAMPLE, seed=0):
+    """Global dataset indices from the CLUSTER sample, keeping drawn groups intact.
+
+    WHY A CLUSTER SAMPLE AND NOT A UNIFORM DRAW. Training the support radius on a uniform
+    subset measures the wrong geometry. A uniform 200k of 4M keeps 5% of the points, so
+    every neighbourhood is thinned by 20x and the k-th nearest neighbour sits ~20^(1/d)
+    further out than it does in the full dataset. The radius that yields 200 neighbours in
+    the subsample is therefore NOT the radius that yields 200 in the target, and worse,
+    any genuine sparsity is invisible: the subsample is sparse because we made it sparse.
+    Whatever the chain learns would have to be un-learned at 4M.
+
+    Drawing whole groups keeps local density at its full-dataset value inside each group,
+    which is where the kernel's support actually lives. ``data_exploration.geom_sample``
+    already draws exactly this -- every member of each sampled (formula, charge, spin)
+    group, 200,017 structures -- for a different purpose (the molecular-graph ceiling
+    needs within-group pairs, which a uniform draw also destroys). Same requirement, same
+    sample.
+
+    Groups are kept WHOLE when trimming to ``n``: taking a random n rows out of the file
+    would re-introduce exactly the thinning the sample exists to avoid, just at 200k
+    instead of 4M. Groups are dropped, never split.
+
+    The group key is NOT stored in the sample file. ``row`` there is the census row index
+    -- one per structure, all 200,017 distinct -- so using it as the key would silently
+    make every structure its own group of size 1, and the "whole groups" trimming would
+    degenerate into exactly the uniform draw this function exists to avoid. It fails
+    silently and looks correct, so the key is recomputed from the census the same way
+    ``geom_sample`` drew it: ``mix(formula, mix(charge, spin))``.
+    """
+    if not os.path.exists(path):
+        raise FileNotFoundError(
+            f"cluster sample not found at {path}. Build it with:\n"
+            f"    python -m data_exploration.geom_sample --sample clusters "
+            f"--n 200000 --workers 8")
+    d = np.load(path, allow_pickle=True)
+    gidx = np.asarray(d["gidx"], dtype=np.int64)
+    if n >= len(gidx):
+        print(f"[data] cluster sample has {len(gidx):,} rows <= requested n={n:,}; "
+              f"using all of them")
+        return np.sort(gidx)
+
+    from data_exploration.census import load_census
+    from data_exploration.families import mix
+    row = np.asarray(d["row"], dtype=np.int64)
+    c, _names, _counts, _fam = load_census(columns=["formula", "charge", "spin"])
+    key_all = mix(c["formula"], mix(c["charge"].astype(np.uint64),
+                                    c["spin"].astype(np.uint64)))
+    grp = key_all[row]
+    keys, inv = np.unique(grp, return_inverse=True)
+    order = np.random.default_rng(seed).permutation(len(keys))
+    sizes = np.bincount(inv, minlength=len(keys))
+    take, tot = [], 0
+    for g in order:
+        if tot + sizes[g] > n:
+            continue                       # drop the group, never split it
+        take.append(g)
+        tot += sizes[g]
+        if tot == n:
+            break
+    keep = np.isin(inv, np.array(take, dtype=np.int64))
+    out = np.sort(gidx[keep])
+    print(f"[data] cluster subset: {len(out):,} rows from {len(take):,} whole groups "
+          f"(of {len(keys):,} available); groups kept intact, never split")
+    return out
+
+
 def get_data(
     src: str = "train_4M",
     n: int = 200_000,
@@ -153,14 +224,24 @@ def get_data(
     charge_key: str = "lowdin_charges",
     category_key: str = "data_id",
     cache_dir: str = "cache",
+    sampling: str = "uniform",
 ) -> Dataset:
     """Draw (or reuse a frozen) n-molecule subset with valid charges, build the
     residual target, and extract integer categories. Indices are frozen to
     ``cache_dir/subset_indices_{n}.npy`` so featurizer/reducer see identical rows.
+
+    ``sampling="cluster"`` sources the subset from ``cluster_indices`` instead of a
+    uniform draw, which is what the radius training needs -- see that function. The two
+    sampling modes get SEPARATE cache files: they are different datasets at the same n,
+    and sharing ``subset_indices_{n}.npy`` between them would silently hand one run the
+    other's rows.
     """
+    if sampling not in ("uniform", "cluster"):
+        raise ValueError("sampling must be 'uniform' or 'cluster'")
     os.makedirs(cache_dir, exist_ok=True)
-    idx_path = os.path.join(cache_dir, f"subset_indices_{n}.npy")
-    mat_path = os.path.join(cache_dir, f"materialized_{n}.pkl")
+    suf = "" if sampling == "uniform" else "_cluster"
+    idx_path = os.path.join(cache_dir, f"subset_indices_{n}{suf}.npy")
+    mat_path = os.path.join(cache_dir, f"materialized_{n}{suf}.pkl")
 
     # FAST PATH: a materialised cache turns n RANDOM lmdb lookups (latency-bound on a
     # network filesystem -- what stalls runs even when bulk throughput is fine) into
@@ -177,7 +258,25 @@ def get_data(
 
     if os.path.exists(idx_path):
         idxs = np.load(idx_path)
-        print(f"[data] reusing cached subset of {len(idxs):,} indices")
+        print(f"[data] reusing cached {sampling} subset of {len(idxs):,} indices")
+    elif sampling == "cluster":
+        idxs = cluster_indices(n, seed=seed)
+        # The charge filter the uniform path applies row by row is applied here too, but
+        # AFTER group selection: dropping individual rows for a missing charge would split
+        # groups, so a group that loses members is simply smaller, not re-drawn. Report the
+        # loss rather than hiding it -- it changes the realised n.
+        keep = []
+        for k, i in enumerate(idxs):
+            q = ds.get_atoms(int(i)).info.get(charge_key)
+            if q is not None and not np.any(np.isnan(np.asarray(q, float))):
+                keep.append(int(i))
+            if (k + 1) % 50_000 == 0:
+                print(f"[data]   charge-checked {k + 1:,}/{len(idxs):,}")
+        dropped = len(idxs) - len(keep)
+        idxs = np.array(keep)
+        print(f"[data] cluster subset: {len(idxs):,} rows kept, {dropped:,} dropped for "
+              f"missing/NaN {charge_key}")
+        np.save(idx_path, idxs)
     else:
         rng = np.random.default_rng(seed)
         pool = rng.permutation(N)
