@@ -363,17 +363,39 @@ def stage_gp(S, a, seed):
             ("maskless, density-matched", s_u, False),
             ("maskless, same radius", s_m, False)]
     res = []
+    n_tr_by_cat = np.bincount(cat_tr, minlength=int(cat_tr.max()) + 1)
     for name, s, mask in arms:
         t0 = time.time()
         mu, var = _gp_arm(Dtr, Dte, base, s, cat_tr, cat_te, r_tr, sv, mask)
         m = _score(r_te, mu, var)
+        # kept per point so the verdict can break the comparison down BY FAMILY SIZE.
+        # The aggregate hides the question that matters most: cross-family borrowing
+        # should help a 200-row family far more than a 3,000-row one, so a mask that
+        # wins on average may still be the wrong call for the small blocks.
         m.update(arm=name, seed=seed, scale=s, mask=mask,
-                 dens=float(_support(Dtr, base * s, cat_tr, cat_tr, mask).mean()))
+                 dens=float(_support(Dtr, base * s, cat_tr, cat_tr, mask).mean()),
+                 cat=cat_te, err=r_te - mu, sd=np.sqrt(var + JITTER), y=r_te,
+                 n_tr_by_cat=n_tr_by_cat)
         res.append(m)
         print(f"   {name:>26}  R2 {m['r2']:>+7.4f}  skill {m['skill']:>+6.2f}%  "
               f"scale-free {m['skill_sf']:>+6.2f}%  cov95 {m['cov95']:.3f}  "
               f"std(z) {m['stdz']:.3f}  sd-range {m['rng']:.2f}  ({time.time() - t0:.0f}s)")
     return res
+
+
+def _fam_skill(arm, m):
+    """Scale-free CRPS skill on one family's test points, same construction as _score:
+    each candidate gets its own global sigma scale on half the points and is scored on
+    the other, so this measures the SHAPE of sigma rather than its scale."""
+    err, sd, y = arm["err"][m], arm["sd"][m], arm["y"][m]
+    mu = y - err
+    mse = float(np.mean(err ** 2))
+    flat = np.full(len(err), np.sqrt(mse))
+    al, h2 = split_scale(err, sd)
+    af, _ = split_scale(err, flat)
+    cs = float(np.mean(crps_gaussian(y[h2], mu[h2], al * sd[h2])))
+    cf = float(np.mean(crps_gaussian(y[h2], mu[h2], af * flat[h2])))
+    return 100.0 * (cf - cs) / cf
 
 
 def verdict_gp(res, a):
@@ -404,6 +426,45 @@ def verdict_gp(res, a):
                        f"{d[k].std(ddof=1) / np.sqrt(len(seeds)):.4f}"
                        if len(seeds) > 1 else f"{d[k].mean():+.4f}")
         print(f"{n:>26} {f('r2'):>16} {f('skill'):>18} {f('skill_sf'):>20}")
+    # ---- BY FAMILY SIZE: does the mask cost the small blocks? ----
+    names_c = a._cat_names
+    print()
+    print("=" * 96)
+    print("BY FAMILY SIZE  (maskless density-matched MINUS masked, paired within seed)")
+    print("=" * 96)
+    print("  A small family has few same-family neighbours to borrow from, so it is the")
+    print("  one cross-family covariance should rescue. If the mask's win is carried by")
+    print("  the big blocks while the small ones lose, the right design is a mask with")
+    print("  exceptions, not a mask.")
+    print(f"\n{'family':>18} {'n_train':>8} {'n_test':>7} {'MSE change':>12} "
+          f"{'d CRPS skill':>13} {'seeds agree':>12}")
+    base_by = {(x['seed']): x for x in by[names[0]]}
+    alt_by = {(x['seed']): x for x in by[names[1]]}
+    cats = sorted(set(np.concatenate([x["cat"] for x in by[names[0]]]).tolist()))
+    for c in cats:
+        dm, dsk, ntr, nte = [], [], [], []
+        for sd_ in seeds:
+            b, al = base_by[sd_], alt_by[sd_]
+            m = b["cat"] == c
+            if m.sum() < 25:
+                continue
+            mse_b = float(np.mean(b["err"][m] ** 2))
+            mse_a = float(np.mean(al["err"][m] ** 2))
+            dm.append((mse_a - mse_b) / max(mse_b, 1e-12))
+            dsk.append(_fam_skill(al, m) - _fam_skill(b, m))
+            ntr.append(int(b["n_tr_by_cat"][c]))
+            nte.append(int(m.sum()))
+        if not dm:
+            continue
+        dm, dsk = np.array(dm), np.array(dsk)
+        agree = "yes" if np.all(dm > 0) or np.all(dm < 0) else "NO"
+        print(f"{str(names_c[c]):>18} {int(np.mean(ntr)):>8,} {int(np.mean(nte)):>7,} "
+              f"{100 * dm.mean():>+11.1f}% {dsk.mean():>+13.2f} {agree:>12}")
+    print("\n  MSE change is the maskless arm's MSE relative to the masked arm's, on that")
+    print("  family's test points. POSITIVE means dropping the mask made that family")
+    print("  WORSE, i.e. the mask is helping it. Families with <25 test points in a seed")
+    print("  are skipped for that seed rather than reported as noise.")
+
     print()
     print("  The DENSITY-MATCHED row is the comparison: it asks whether, at equal")
     print("  computational cost, support is better spent within families or wherever the")
@@ -454,6 +515,7 @@ def main():
               + (f"  centring={a.center}" if a.stage == "variogram" else ""))
         print("=" * 96)
         if a.stage == "gp":
+            a._cat_names = S["names"]
             out.extend(stage_gp(S, a, seed))
         else:
             out.append(stage_variogram(S, a, seed))
