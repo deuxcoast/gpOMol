@@ -81,6 +81,35 @@ class RadiusTrainConfig:
     r_bounds_span: float = 4.0         # multiplicative half-span around the centre
     budget_gb: float = 40.0            # driver-side CSR budget -> radius upper bound
 
+    # THE SPARSITY-PREFERRING PRIOR: a box, and a gamma inside it.
+    #
+    # The box alone is not a sparsity prior, it is a feasibility region -- flat inside,
+    # so within it the likelihood decides alone, and the likelihood wants DENSE. Measured:
+    # every informative family's radius optimum sits at 81-100% block density
+    # (`percat-radius-and-likelihood-gate`). A flat-in-box prior would therefore hand back
+    # the dense GP that gp2Scale exists to avoid, and the box's upper edge -- a memory
+    # budget -- would be what actually chose the radius. `TrainResult.at_bound` already
+    # calls that outcome uninterpretable.
+    #
+    # So the prior has to do real work inside the box, and gp2Scale sec 2.2 says it should:
+    # sparsity comes from the prior, not the data. A gamma is the natural choice on a
+    # positive scale parameter, and it is anchored where it can be READ:
+    #
+    #     mode     = the radius that yields `prior_neighbors` neighbours per row
+    #     strength = what it charges, in NATS, to double that radius
+    #
+    # Anchoring the mode in NEIGHBOURS PER ROW is what makes the prior reportable as a
+    # stated computational budget rather than a tuning constant -- the same unit the
+    # likelihood profiles are read in. Strength is given in nats rather than as a shape
+    # parameter for the same reason, and because the shape's natural-looking values are
+    # far too weak to matter: k=3 charges 0.6 nats to double the support against a
+    # likelihood that will pay hundreds. See `shape_for_penalty`. The default is
+    # deliberately of the same order as the per-family likelihood gains the profiling
+    # measured, so the two are actually in contention.
+    prior_neighbors: int = 200         # gamma mode, in neighbours per row
+    prior_nats_per_doubling: float = 200.0
+    prior_on_sv: bool = False          # keep the signal variances flat inside the box
+
     # solver. NOTE solve_tol=1e-6, not fvgp's 1e-5 default: measured, MINRES at 1e-5
     # lands 3.15e-3 off the dense reference (above our 1e-3 parity bar) while reporting
     # convergence and emitting zero warnings. At 1e-6 it matches CG (6.4e-5 vs 4.4e-5).
@@ -177,7 +206,7 @@ def radius_bounds(chan, y_resid_tr, cat_tr, cfg, names=None):
         d = Ztr.shape[1]
         kw = dict(dim=d, data_id_tr=cat_tr, data_id_te=None, sample=cfg.diag_sample)
         anchors = {}
-        for k in (5, 60, cfg.seed_neighbors, 500):
+        for k in sorted({5, 60, cfg.seed_neighbors, cfg.prior_neighbors, 500}):
             anchors[k] = cutoff_for_neighbors(Ztr, Zte, k, dim=d, sample=cfg.diag_sample)
         sv = semivariogram(Ztr, y_resid_tr, sample=cfg.diag_sample, cat=cat_tr)
         r_var = range_from_variogram(sv["lag"], sv["gamma"], sv["sill"])
@@ -281,6 +310,73 @@ def make_proposals(bounds, C, step_frac=0.06, x0=None):
 # ---------------------------------------------------------------------- the prior
 
 
+#: nats charged per unit of (shape - 1) for a doubling of the radius: ln 2 - 1.
+_DOUBLING = 1.0 - np.log(2.0)
+
+
+def shape_for_penalty(nats_per_doubling):
+    """Gamma shape k such that doubling the radius costs `nats_per_doubling` nats.
+
+    THE REASON THIS EXISTS. A shape parameter cannot be argued about, and worse, the
+    obvious values are far too weak to do the job. The gamma's penalty for widening by a
+    factor u is exactly (k - 1)(ln u - u + 1), so a doubling costs 0.307(k - 1) nats: k=3
+    charges 0.6 nats and k=8 charges 2.2. The likelihood's appetite for a wider radius was
+    measured in HUNDREDS to THOUSANDS of nats per family
+    (`percat-radius-and-likelihood-gate`). A prior at k=3 is therefore not a
+    sparsity-preferring prior at all -- it is a rounding error on the likelihood, and it
+    would hand back the dense GP while appearing to be configured against it.
+
+    So the strength is specified in the same unit the likelihood is profiled in, and the
+    shape is derived. That also makes the prior's job reportable in one sentence: it
+    charges N nats to double the support, against a likelihood that will pay M."""
+    nats = float(nats_per_doubling)
+    if nats <= 0:
+        raise ValueError("prior strength must be positive; a zero penalty is a flat "
+                         "prior, which returns the dense GP")
+    return 1.0 + nats / _DOUBLING
+
+
+def gamma_logpdf(r, shape, mode):
+    """log Gamma(r; shape k, scale theta) up to a constant, parameterised by its MODE.
+
+    theta = mode / (k - 1), so k > 1 is required for the mode to exist at all -- at k = 1
+    the gamma is an exponential whose mode is 0 and the "budget" would be no budget. The
+    normalising constant is dropped: it depends only on (k, theta), which are fixed
+    throughout a chain, so it cancels in every Metropolis ratio."""
+    if shape <= 1.0:
+        raise ValueError("prior_shape must be > 1: at k <= 1 the gamma's mode is 0, so "
+                         "there is no neighbour budget for it to sit on")
+    r = np.asarray(r, float)
+    if np.any(r <= 0):
+        return -np.inf
+    theta = np.asarray(mode, float) / (shape - 1.0)
+    return float(np.sum((shape - 1.0) * np.log(r) - r / theta))
+
+
+def prior_strength_report(meta, cfg, anchors_by_chan):
+    """Print what the prior CHARGES, in nats, at radii above the budget.
+
+    A shape parameter is not a quantity anyone can argue about; "this prior charges 7.4
+    nats to double the radius" is. It is also the number to weigh against the likelihood
+    profiles, which are reported in nats per family on the same axis."""
+    k, m = meta["prior_shape"], meta["prior_mode"]
+    print(f"[prior] gamma inside the box: mode at the {cfg.prior_neighbors}-neighbour "
+          f"radius {np.round(m, 4)}, strength {cfg.prior_nats_per_doubling:g} nats per "
+          f"doubling (shape k={k:.1f})")
+    for i, name in enumerate(meta["names"]):
+        a = anchors_by_chan[name]["anchors"]
+        row = []
+        for mult in (0.5, 1.0, 2.0, 4.0):
+            r = m[i] * mult
+            d = gamma_logpdf([r], k, [m[i]]) - gamma_logpdf([m[i]], k, [m[i]])
+            row.append(f"{mult:g}x r->{d:+.1f}")
+        print(f"[prior] {name:>7}: " + "   ".join(row) +
+              "   (nats relative to the budget radius; NEGATIVE penalises)")
+    print(f"[prior] weigh these against the likelihood's appetite: profiling found every "
+          f"informative family's radius optimum at 81-100% block density, so the prior "
+          f"is the only thing standing between this chain and a dense GP.")
+
+
 def nnz_budget_prior(meta):
     """MCMC prior that also enforces the memory budget, logs the trace, and checkpoints.
 
@@ -290,13 +386,19 @@ def nnz_budget_prior(meta):
     GPtraining.train, so there is nowhere else to stand.
 
     1. The box check fvgp would do anyway.
-    2. The JOINT nnz constraint, which per-channel box bounds cannot express: the
+    2. The GAMMA DENSITY INSIDE THE BOX -- the sparsity-preferring prior itself. This is
+       the part that is not bookkeeping: flat-inside-the-box leaves the radius to a
+       likelihood that demonstrably wants 81-100% block density, so without a density
+       here the chain returns a dense GP and the box's upper edge (a memory budget) is
+       what picked the answer. See RadiusTrainConfig.prior_neighbors.
+    3. The JOINT nnz constraint, which per-channel box bounds cannot express: the
        additive kernel's cost is driven by the union of the channels' supports, so a
        proposal can sit inside every per-channel bound and still be unaffordable.
        Estimated driver-side on a subsample via `conditioning.sparse_wendland_gram` --
        milliseconds against a covariance build costing tens of seconds -- and rejected
-       for free before any worker is asked to do anything.
-    3. Progress reporting, trace + warning-count logging, and the checkpoint write.
+       for free before any worker is asked to do anything. It stays a HARD rejection
+       rather than becoming part of the gamma: memory is a constraint, not a preference.
+    4. Progress reporting, trace + warning-count logging, and the checkpoint write.
        This is the ONLY place any of that can happen: a chain runs for hours, and
        everything else in this module prints either before it starts or after it ends.
     """
@@ -323,7 +425,10 @@ def nnz_budget_prior(meta):
         if np.isfinite(nnz) and nnz > meta["nnz_budget"]:
             meta["n_budget_rejects"] += 1
             return -np.inf
-        return 0.0
+        lp = gamma_logpdf(theta[C:], meta["prior_shape"], meta["prior_mode"])
+        if meta.get("prior_on_sv"):
+            lp += gamma_logpdf(theta[:C], meta["prior_shape"], meta["sv_mode"])
+        return lp
 
     return prior
 
@@ -460,10 +565,30 @@ def train_radii(chan, y_tr, cat_tr, client, cfg, names=None, size_tr=None):
         "nnz_budget": cfg.budget_gb * 1e9 / 12.0,
         "log": [], "n_budget_rejects": 0, "n_box_rejects": 0, "bounds": bounds,
         "checkpoint": cfg.checkpoint, "counter": None,
+        # the sparsity-preferring prior, anchored in neighbours per row
+        "names": names,
+        "prior_shape": shape_for_penalty(cfg.prior_nats_per_doubling),
+        "prior_mode": np.array([bmeta[n]["anchors"][cfg.prior_neighbors] for n in names]),
+        "prior_on_sv": cfg.prior_on_sv,
+        "sv_mode": sv0.copy(),
         "log_every": cfg.log_every, "t0": time.time(),
         # 2 proposal blocks -> 2 prior calls per sweep; drives the progress ETA
         "n_total_proposals": 2 * cfg.n_updates,
     }
+
+    prior_strength_report(meta, cfg, bmeta)
+    # A prior mode outside the box means the two halves of the prior disagree: the gamma
+    # pulls toward a radius the box forbids, so the chain sits against a bound and
+    # `at_bound` reports the run uninterpretable -- for a reason that is a configuration
+    # error rather than a finding. Cheap to check, expensive to diagnose after the fact.
+    pm, plo, phi = meta["prior_mode"], bounds[C:, 0], bounds[C:, 1]
+    if np.any(pm < plo) or np.any(pm > phi):
+        bad = [names[i] for i in range(C) if pm[i] < plo[i] or pm[i] > phi[i]]
+        raise SystemExit(
+            f"[prior] the gamma's mode {np.round(pm, 4)} is OUTSIDE the box "
+            f"[{np.round(plo, 4)}, {np.round(phi, 4)}] on {bad}. The prior would pull the "
+            f"chain against a bound and the run would report as uninterpretable. Either "
+            f"raise --r-bounds-span / --budget-gb, or move --prior-neighbors inside.")
 
     gp, _ = build_gp(
         Xtr, y_fit_s, None, None, client, channels=specs, signal_var=sv0,
