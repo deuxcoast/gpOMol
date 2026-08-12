@@ -309,8 +309,13 @@ def get_data(
     mean = ExtensiveMean().fit(Z, Y, C, S)
     y = mean.residual(Z, Y, C, S)
     cats, names = _encode_categories(raw_cat)
-    mean.save(os.path.join(cache_dir, f"mean_model_{n}.npz"))
-    np.save(os.path.join(cache_dir, f"y_residual_{n}.npy"), y)
+    # `suf` here for the same reason it is on the index and materialisation caches: the
+    # cluster and uniform subsets are DIFFERENT datasets at the same n, with different
+    # ExtensiveMean fits and different residuals. Sharing these filenames meant a cluster
+    # run silently overwrote the uniform run's mean model and residual -- caught only
+    # because git flagged two modified files after a smoke test.
+    mean.save(os.path.join(cache_dir, f"mean_model_{n}{suf}.npz"))
+    np.save(os.path.join(cache_dir, f"y_residual_{n}{suf}.npy"), y)
     print(
         f"[data] residual var={np.var(y):.4g} (std {np.std(y):.4g}); "
         f"{len(names)} categories: {names}"
