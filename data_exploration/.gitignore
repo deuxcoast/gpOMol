@@ -14,3 +14,6 @@ cache/strain_*.npz
 !cache/families.json
 !cache/warnings.json
 !cache/descriptors.json
+
+# The cluster sample IS tracked: wl_gp2scale.data.cluster_indices reads it.
+!cache/geom_clusters_200017.npz
