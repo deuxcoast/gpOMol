@@ -50,3 +50,8 @@ cache/emb_*.npz
 !cache/product/*.npz
 !cache/percat/*.npz
 !cache/emb_20000_s*.npz
+
+# ...and the results behind the 40,000, 80,000 and 200,000 rows of Table 1
+!cache/product_40k/*.npz
+!cache/product_80k/*.npz
+!cache/product_200k_uq/*.npz
